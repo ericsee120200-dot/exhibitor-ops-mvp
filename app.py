@@ -19,13 +19,18 @@ if "faq_cache" not in st.session_state:
 
 # 中英展覽常見術語對照（可隨時按你嘅展會手冊再加）
 QUERY_SYNONYMS = {
-    "取消": ["cancel", "cancellation", "cancelled", "postponement", "terminate", "termination"],
+    "宣傳品": [
+        "publicity material", "publicity materials", "stand materials",
+        "promotional gifts", "catalogues", "pamphlets", "trolleys",
+        "abandoned", "move-in", "move-out", "clause 53", "clause 56"
+    ],
+    "取消": ["cancel", "cancellation", "cancelled", "postponement", "terminate", "termination", "clause 79"],
     "延期": ["postpone", "postponement", "reschedule", "postponed", "clause 79"],
     "改期": ["postpone", "postponement", "reschedule", "change of date"],
     "退款": ["refund", "return", "monies", "forfeit", "forfeited", "reimburse"],
     "冇得參展": ["terminate", "termination", "ban", "right to exhibit", "forfeited", "close the stand", "clause 76"],
     "終止": ["terminate", "termination", "ban", "right to exhibit", "clause 76", "clause 77", "clause 78"],
-    "禁止": ["ban", "prohibit", "forbidden", "terminate", "termination", "clause 76"],
+    "禁止": ["ban", "prohibit", "forbidden", "terminate", "termination", "trolleys", "clause 76"],
     "圖則": ["drawing", "drawings", "design", "plan", "submission", "raw space", "custom-built"],
     "交圖": ["drawing", "drawings", "design", "plan", "submit", "submission", "deadline"],
     "光地": ["raw space", "custom-built", "space only", "contractor"],
@@ -36,10 +41,10 @@ QUERY_SYNONYMS = {
     "吊點": ["rigging", "suspension", "ceiling", "truss"],
     "高度": ["height", "maximum height", "elevation", "limit"],
     "搭建": ["construction", "build-up", "contractor", "stand fitting", "safety"],
-    "搬運": ["handling", "drayage", "move-in", "move-out", "freight", "cargo", "forwarder"],
+    "搬運": ["handling", "drayage", "move-in", "move-out", "freight", "cargo", "forwarder", "trolleys"],
     "卸貨": ["unloading", "loading", "delivery", "vehicle", "dock", "marshalling"],
     "進場": ["move-in", "build-up", "admission", "badge", "pass"],
-    "撤展": ["move-out", "dismantling", "teardown", "removal"],
+    "撤展": ["move-out", "dismantling", "teardown", "removal", "abandoned"],
     "證件": ["badge", "pass", "exhibitor pass", "contractor pass", "registration"],
     "保險": ["insurance", "liability", "indemnity", "public liability", "damage"],
     "消防": ["fire", "flame", "retardant", "extinguisher", "safety", "hazardous"],
@@ -52,13 +57,22 @@ STOP_TOKENS = {
     "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
     "will", "shall", "may", "can", "not", "all", "any", "other", "such",
     "exhibition", "exhibitor", "exhibitors", "organiser", "organizer",
-    "的", "了", "在", "是", "有", "和", "與", "及", "或", "請", "問", "點", "咁", "幾", "時",
+    "的", "了", "在", "是", "有", "和", "與", "及", "或", "請", "問", "點", "咁", "幾", "時", "咩",
 }
 
 
 def tokenize(text: str) -> list[str]:
-    raw = re.findall(r"[a-zA-Z0-9]{2,}|[\u4e00-\u9fff]{2,4}", text.lower())
-    return [t for t in raw if t not in STOP_TOKENS]
+    text_l = text.lower()
+    en_tokens = re.findall(r"[a-z0-9]{2,}", text_l)
+    zh_chars = "".join(re.findall(r"[\u4e00-\u9fff]", text_l))
+    zh_tokens = []
+    for n in (1, 2, 3):
+        if len(zh_chars) >= n:
+            for i in range(len(zh_chars) - n + 1):
+                gram = zh_chars[i : i + n]
+                if gram not in STOP_TOKENS:
+                    zh_tokens.append(gram)
+    return [t for t in en_tokens + zh_tokens if t not in STOP_TOKENS]
 
 
 def split_page_into_chunks(text: str, chunk_size: int = 850, overlap: int = 150) -> list[str]:
@@ -130,16 +144,17 @@ def expand_query(query: str) -> tuple[set[str], list[str]]:
 
     for zh_term, en_terms in QUERY_SYNONYMS.items():
         if zh_term in q_lower:
-            tokens.add(zh_term)
+            tokens.update(tokenize(zh_term))
             for term in en_terms:
-                if " " in term:
-                    phrases.append(term.lower())
-                tokens.update(tokenize(term))
+                t_low = term.lower()
+                if " " in t_low:
+                    phrases.append(t_low)
+                tokens.update(tokenize(t_low))
 
     return tokens, phrases
 
 
-def get_relevant_chunks(query: str, chunks_data: list[dict], top_k: int = 24) -> list[dict]:
+def get_relevant_chunks(query: str, chunks_data: list[dict], top_k: int = 28) -> list[dict]:
     if not chunks_data:
         return []
     if len(chunks_data) <= top_k:
@@ -165,7 +180,9 @@ def get_relevant_chunks(query: str, chunks_data: list[dict], top_k: int = 24) ->
             df = doc_freq.get(t, 0)
             if df == 0:
                 continue
-            idf = math.log((total_docs + 1) / (df + 0.5)) + 1.0
+            # 較長詞語（如英文詞或 2-3 字中文）比單字更有鑑別力
+            length_boost = 1.6 if len(t) >= 2 else 0.6
+            idf = (math.log((total_docs + 1) / (df + 0.5)) + 1.0) * length_boost
             tf = txt_l.count(t)
             if tf > 0:
                 score += min(tf, 5) * idf
@@ -174,9 +191,9 @@ def get_relevant_chunks(query: str, chunks_data: list[dict], top_k: int = 24) ->
 
         for ph in q_phrases:
             if ph in txt_l:
-                score += 6.0
-            if ph in hdr_l:
                 score += 8.0
+            if ph in hdr_l:
+                score += 10.0
 
         if score > 0:
             scored.append((score, -idx, c))
@@ -184,19 +201,31 @@ def get_relevant_chunks(query: str, chunks_data: list[dict], top_k: int = 24) ->
     scored.sort(reverse=True)
 
     selected = []
-    page_counts: dict[tuple[str, int], int] = {}
+    used_ids = set()
+
+    # 1. 先為每份 PDF 保留最多 3 個最高分段落，確保多份 PDF 都有機會被睇到
+    files_present = list(dict.fromkeys(c["file"] for c in chunks_data))
+    per_file_seed = max(1, min(3, top_k // max(1, len(files_present) * 2)))
+    for f in files_present:
+        f_items = [item for item in scored if item[2]["file"] == f]
+        for _, _, c in f_items[:per_file_seed]:
+            cid = id(c)
+            if cid not in used_ids and len(selected) < top_k:
+                selected.append(c)
+                used_ids.add(cid)
+
+    # 2. 其餘名額直接按總分高低補齊，唔再硬卡每頁上限
     for _, _, c in scored:
-        key = (c["file"], c["page"])
-        if page_counts.get(key, 0) >= 2:
-            continue
-        selected.append(c)
-        page_counts[key] = page_counts.get(key, 0) + 1
         if len(selected) >= top_k:
             break
+        cid = id(c)
+        if cid not in used_ids:
+            selected.append(c)
+            used_ids.add(cid)
 
-    # 若命中極少，平均抽每份 PDF 頭幾段作參考，而唔係淨係第 1 頁
+    # 3. 若完全冇高分命中，平均抽每份 PDF 頭幾段作參考
     if not selected:
-        per_file = max(1, top_k // max(1, len({c["file"] for c in chunks_data})))
+        per_file = max(1, top_k // max(1, len(files_present)))
         file_counts: dict[str, int] = {}
         for c in chunks_data:
             f = c["file"]
@@ -294,7 +323,7 @@ if prompt := st.chat_input("請輸入問題（例如：展會取消咁點？ / W
             })
         else:
             with st.spinner("檢索百頁手冊並分析中..."):
-                selected_chunks = get_relevant_chunks(prompt, pdf_chunks, top_k=24)
+                selected_chunks = get_relevant_chunks(prompt, pdf_chunks, top_k=28)
                 relevant_pdf_text = format_chunks_context(selected_chunks)
                 sources = list(dict.fromkeys(
                     f"{c['file']} - 第 {c['page']} 頁" for c in selected_chunks
@@ -304,7 +333,7 @@ if prompt := st.chat_input("請輸入問題（例如：展會取消咁點？ / W
 你係專業嘅「展覽營運 AI 助手」。所有手冊及通告知識必須嚴格來自下方「相關 PDF 文件內容」，唔可以使用任何外部或預設手冊知識。請嚴格遵守以下規則：
 1. 【語言一致】：自動偵測用戶提問語言（繁體中文、簡體中文、英文、日文等），並用完全相同語言回答。即使 PDF 係英文，只要用戶問中文，就必須用繁體中文清晰回答，並附上原文重點／條款編號作核對。
 2. 【新舊資料覆蓋】：若多份 PDF 之間有衝突或補充（例如日期、條款更改），以較新或最新通告／更新文件為準，並指出來源檔案。
-3. 【資料來源】：回答結尾必須用括號標註完全符合原文嘅 PDF 檔名及頁數，例如（來源：en.pdf 第 12 頁）。嚴禁估計或寫錯頁數。
+3. 【資料來源】：回答結尾必須用括號標註完全符合原文嘅 PDF 檔名及頁數，例如（來源：en.pdf 第 9 頁）。嚴禁估計或寫錯頁數。
 4. 【嚴禁編造】：如果下方 PDF 片段及已核對攤位資料都冇明確相關資料，絕對唔可以自己作答或用一般常識頂替！請禮貌表示「現有 PDF 文件暫無相關資料，已為您記錄並轉交營運團隊跟進」，並在回覆最後一行加上標籤：[ESCALATE_TICKET]
 5. 【私隱保護】：只有當下方顯示「已核對攤位」時，先可以回答該攤位嘅個別進度；否則一律要求用戶喺左邊輸入正確攤位號同核對碼。
 6. 【免責提示】：如涉及截止日期、費用或安全規定，請簡短提醒「最終安排以主辦方最新書面通知為準」。
