@@ -19,10 +19,13 @@ if "faq_cache" not in st.session_state:
 
 # 中英展覽常見術語對照（可隨時按你嘅展會手冊再加）
 QUERY_SYNONYMS = {
-    "取消": ["cancel", "cancellation", "cancelled", "postponement"],
-    "延期": ["postpone", "postponement", "reschedule", "postponed"],
+    "取消": ["cancel", "cancellation", "cancelled", "postponement", "terminate", "termination"],
+    "延期": ["postpone", "postponement", "reschedule", "postponed", "clause 79"],
     "改期": ["postpone", "postponement", "reschedule", "change of date"],
-    "退款": ["refund", "return", "monies", "forfeit", "reimburse"],
+    "退款": ["refund", "return", "monies", "forfeit", "forfeited", "reimburse"],
+    "冇得參展": ["terminate", "termination", "ban", "right to exhibit", "forfeited", "close the stand", "clause 76"],
+    "終止": ["terminate", "termination", "ban", "right to exhibit", "clause 76", "clause 77", "clause 78"],
+    "禁止": ["ban", "prohibit", "forbidden", "terminate", "termination", "clause 76"],
     "圖則": ["drawing", "drawings", "design", "plan", "submission", "raw space", "custom-built"],
     "交圖": ["drawing", "drawings", "design", "plan", "submit", "submission", "deadline"],
     "光地": ["raw space", "custom-built", "space only", "contractor"],
@@ -41,8 +44,8 @@ QUERY_SYNONYMS = {
     "保險": ["insurance", "liability", "indemnity", "public liability", "damage"],
     "消防": ["fire", "flame", "retardant", "extinguisher", "safety", "hazardous"],
     "噪音": ["noise", "sound", "decibel", "audio", "amplifier"],
-    "違規": ["breach", "penalty", "terminate", "termination", "violation", "deposit"],
-    "按金": ["deposit", "performance bond", "security deposit", "refund"],
+    "違規": ["breach", "penalty", "terminate", "termination", "violation", "deposit", "clause 76"],
+    "按金": ["deposit", "performance bond", "security deposit", "refund", "forfeited"],
 }
 
 STOP_TOKENS = {
@@ -136,7 +139,7 @@ def expand_query(query: str) -> tuple[set[str], list[str]]:
     return tokens, phrases
 
 
-def get_relevant_chunks(query: str, chunks_data: list[dict], top_k: int = 20) -> list[dict]:
+def get_relevant_chunks(query: str, chunks_data: list[dict], top_k: int = 24) -> list[dict]:
     if not chunks_data:
         return []
     if len(chunks_data) <= top_k:
@@ -146,7 +149,6 @@ def get_relevant_chunks(query: str, chunks_data: list[dict], top_k: int = 20) ->
     if not q_tokens and not q_phrases:
         return chunks_data[:top_k]
 
-    # 計算每個詞喺成批手冊入面出現嘅段落數（越罕見分數越高）
     total_docs = len(chunks_data)
     doc_freq = {
         t: sum(1 for c in chunks_data if t in c["token_set"])
@@ -181,7 +183,6 @@ def get_relevant_chunks(query: str, chunks_data: list[dict], top_k: int = 20) ->
 
     scored.sort(reverse=True)
 
-    # 限制同一頁最多抽 2 段，確保可以覆蓋更多唔同頁數同唔同 PDF
     selected = []
     page_counts: dict[tuple[str, int], int] = {}
     for _, _, c in scored:
@@ -193,13 +194,17 @@ def get_relevant_chunks(query: str, chunks_data: list[dict], top_k: int = 20) ->
         if len(selected) >= top_k:
             break
 
-    # 若命中極少，補每份 PDF 頭幾段作基本參考
+    # 若命中極少，平均抽每份 PDF 頭幾段作參考，而唔係淨係第 1 頁
     if not selected:
-        seen_files = set()
+        per_file = max(1, top_k // max(1, len({c["file"] for c in chunks_data})))
+        file_counts: dict[str, int] = {}
         for c in chunks_data:
-            if c["file"] not in seen_files:
+            f = c["file"]
+            if file_counts.get(f, 0) < per_file:
                 selected.append(c)
-                seen_files.add(c["file"])
+                file_counts[f] = file_counts.get(f, 0) + 1
+                if len(selected) >= top_k:
+                    break
 
     return selected
 
@@ -289,9 +294,8 @@ if prompt := st.chat_input("請輸入問題（例如：展會取消咁點？ / W
             })
         else:
             with st.spinner("檢索百頁手冊並分析中..."):
-                selected_chunks = get_relevant_chunks(prompt, pdf_chunks, top_k=20)
+                selected_chunks = get_relevant_chunks(prompt, pdf_chunks, top_k=24)
                 relevant_pdf_text = format_chunks_context(selected_chunks)
-                # 去重顯示檢索過嘅檔名及頁碼
                 sources = list(dict.fromkeys(
                     f"{c['file']} - 第 {c['page']} 頁" for c in selected_chunks
                 ))
@@ -300,7 +304,7 @@ if prompt := st.chat_input("請輸入問題（例如：展會取消咁點？ / W
 你係專業嘅「展覽營運 AI 助手」。所有手冊及通告知識必須嚴格來自下方「相關 PDF 文件內容」，唔可以使用任何外部或預設手冊知識。請嚴格遵守以下規則：
 1. 【語言一致】：自動偵測用戶提問語言（繁體中文、簡體中文、英文、日文等），並用完全相同語言回答。即使 PDF 係英文，只要用戶問中文，就必須用繁體中文清晰回答，並附上原文重點／條款編號作核對。
 2. 【新舊資料覆蓋】：若多份 PDF 之間有衝突或補充（例如日期、條款更改），以較新或最新通告／更新文件為準，並指出來源檔案。
-3. 【資料來源】：回答結尾必須用括號標註完全符合原文嘅 PDF 檔名及頁數，例如（來源：en.pdf 第 13 頁）。嚴禁估計或寫錯頁數。
+3. 【資料來源】：回答結尾必須用括號標註完全符合原文嘅 PDF 檔名及頁數，例如（來源：en.pdf 第 12 頁）。嚴禁估計或寫錯頁數。
 4. 【嚴禁編造】：如果下方 PDF 片段及已核對攤位資料都冇明確相關資料，絕對唔可以自己作答或用一般常識頂替！請禮貌表示「現有 PDF 文件暫無相關資料，已為您記錄並轉交營運團隊跟進」，並在回覆最後一行加上標籤：[ESCALATE_TICKET]
 5. 【私隱保護】：只有當下方顯示「已核對攤位」時，先可以回答該攤位嘅個別進度；否則一律要求用戶喺左邊輸入正確攤位號同核對碼。
 6. 【免責提示】：如涉及截止日期、費用或安全規定，請簡短提醒「最終安排以主辦方最新書面通知為準」。
