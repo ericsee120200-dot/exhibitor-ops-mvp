@@ -4,20 +4,19 @@ import re
 import streamlit as st
 from openai import OpenAI
 from pypdf import PdfReader
-from manual_data import EXHIBITOR_STATUS
 
 st.set_page_config(page_title="Exhibitor Ops AI 助手 (MVP)", page_icon="🎪")
 st.title("🎪 Exhibitor Ops AI 營運助手 (Demo)")
-st.caption("支援百頁級 PDF 手冊 • 稀有詞加權檢索 • 中英雙語對照 • 常見問題秒回")
+st.caption("支援中／英／多語言查詢 • 全量索引 PDF 手冊 • 智能分流反問 • 常見問題秒回")
 
-if "tickets" not in st.session_state:
-    st.session_state.tickets = []
 if "messages" not in st.session_state:
     st.session_state.messages = []
 if "faq_cache" not in st.session_state:
     st.session_state.faq_cache = {}
+if "pending_choice" not in st.session_state:
+    # 儲存最近一輪出現 1. 2. 3. 選項時嘅原問題，方便用戶直接撳 1 / 2 / 3 追問
+    st.session_state.pending_choice = None
 
-# 中英展覽常見術語對照（可隨時按你嘅展會手冊再加）
 QUERY_SYNONYMS = {
     "宣傳品": [
         "publicity material", "publicity materials", "stand materials",
@@ -43,10 +42,10 @@ QUERY_SYNONYMS = {
     "搭建": ["construction", "build-up", "contractor", "stand fitting", "safety"],
     "搬運": ["handling", "drayage", "move-in", "move-out", "freight", "cargo", "forwarder", "trolleys"],
     "卸貨": ["unloading", "loading", "delivery", "vehicle", "dock", "marshalling"],
-    "進場": ["move-in", "build-up", "admission", "badge", "pass"],
+    "進場": ["move-in", "build-up", "admission", "badge", "pass", "arrival", "hours"],
     "撤展": ["move-out", "dismantling", "teardown", "removal", "abandoned"],
     "證件": ["badge", "pass", "exhibitor pass", "contractor pass", "registration"],
-    "保險": ["insurance", "liability", "indemnity", "public liability", "damage"],
+    "保險": ["insurance", "liability", "indemnity", "public liability", "damage", "cover"],
     "消防": ["fire", "flame", "retardant", "extinguisher", "safety", "hazardous"],
     "噪音": ["noise", "sound", "decibel", "audio", "amplifier"],
     "違規": ["breach", "penalty", "terminate", "termination", "violation", "deposit", "clause 76"],
@@ -180,7 +179,6 @@ def get_relevant_chunks(query: str, chunks_data: list[dict], top_k: int = 28) ->
             df = doc_freq.get(t, 0)
             if df == 0:
                 continue
-            # 較長詞語（如英文詞或 2-3 字中文）比單字更有鑑別力
             length_boost = 1.6 if len(t) >= 2 else 0.6
             idf = (math.log((total_docs + 1) / (df + 0.5)) + 1.0) * length_boost
             tf = txt_l.count(t)
@@ -203,7 +201,6 @@ def get_relevant_chunks(query: str, chunks_data: list[dict], top_k: int = 28) ->
     selected = []
     used_ids = set()
 
-    # 1. 先為每份 PDF 保留最多 3 個最高分段落，確保多份 PDF 都有機會被睇到
     files_present = list(dict.fromkeys(c["file"] for c in chunks_data))
     per_file_seed = max(1, min(3, top_k // max(1, len(files_present) * 2)))
     for f in files_present:
@@ -214,7 +211,6 @@ def get_relevant_chunks(query: str, chunks_data: list[dict], top_k: int = 28) ->
                 selected.append(c)
                 used_ids.add(cid)
 
-    # 2. 其餘名額直接按總分高低補齊，唔再硬卡每頁上限
     for _, _, c in scored:
         if len(selected) >= top_k:
             break
@@ -223,7 +219,6 @@ def get_relevant_chunks(query: str, chunks_data: list[dict], top_k: int = 28) ->
             selected.append(c)
             used_ids.add(cid)
 
-    # 3. 若完全冇高分命中，平均抽每份 PDF 頭幾段作參考
     if not selected:
         per_file = max(1, top_k // max(1, len(files_present)))
         file_counts: dict[str, int] = {}
@@ -250,24 +245,106 @@ def normalize_question(q: str) -> str:
     return re.sub(r"\s+", " ", q.strip().lower())
 
 
+def has_numbered_options(text: str) -> bool:
+    return bool(re.search(r"(^|\n)\s*[123]\.", text))
+
+
+def handle_user_query(user_query: str) -> None:
+    # 如果上一輪 AI 問咗 1. 2. 3.，而今次用戶只覆「1」／「2」／「3」，自動併入原本問題去檢索同作答
+    retrieval_query = user_query
+    if user_query.strip() in {"1", "2", "3"} and st.session_state.pending_choice:
+        retrieval_query = f"{st.session_state.pending_choice}（用戶選擇第 {user_query.strip()} 項）"
+
+    st.session_state.messages.append({"role": "user", "content": user_query})
+    with st.chat_message("user"):
+        st.markdown(user_query)
+
+    cache_key = normalize_question(retrieval_query)
+
+    with st.chat_message("assistant"):
+        if cache_key in st.session_state.faq_cache:
+            cached_item = st.session_state.faq_cache[cache_key]
+            reply = cached_item["reply"]
+            sources = cached_item.get("sources", [])
+            st.caption("⚡ 即時快取回覆")
+            st.markdown(reply)
+            if sources:
+                with st.expander("🔍 查看今次檢索頁面"):
+                    for s in sources:
+                        st.caption(f"• {s}")
+            st.session_state.messages.append({
+                "role": "assistant",
+                "content": reply,
+                "sources": sources,
+            })
+            st.session_state.pending_choice = retrieval_query if has_numbered_options(reply) else None
+            return
+
+        with st.spinner("檢索 PDF 手冊並分析中..."):
+            selected_chunks = get_relevant_chunks(retrieval_query, pdf_chunks, top_k=28)
+            relevant_pdf_text = format_chunks_context(selected_chunks)
+            sources = list(dict.fromkeys(
+                f"{c['file']} - 第 {c['page']} 頁" for c in selected_chunks
+            ))
+
+            system_instruction = f"""
+你係專業嘅「展覽營運 AI 助手」。所有手冊及通告知識必須嚴格來自下方「相關 PDF 文件內容」，唔可以使用任何外部或預設手冊知識。請嚴格遵守以下規則：
+1. 【語言一致】：自動偵測用戶提問語言（繁體中文、簡體中文、英文、日文等），並用完全相同語言回答。即使 PDF 係英文，只要用戶問中文，就必須用繁體中文清晰回答，並附上原文重點／條款編號作核對。
+2. 【新舊資料覆蓋】：若多份 PDF 之間有衝突或補充（例如日期、條款更改），以較新或最新通告／更新文件為準，並指出來源檔案。
+3. 【資料來源】：回答結尾必須用括號標註完全符合原文嘅 PDF 檔名及頁數，例如（來源：en.pdf 第 9 頁）。嚴禁估計或寫錯頁數。
+4. 【嚴禁編造】：如果下方 PDF 片段冇明確相關資料，直接禮貌表示「現有 PDF 文件暫無相關資料，請向主辦方或營運團隊查詢」，唔好作答，亦唔好要求用戶提供攤位號碼或核對碼（本系統只查閱公開手冊條款，不涉及個別攤位資料）。
+5. 【分流反問】：當 PDF 內有多個明顯唔同嘅範疇、適用對象或情況（例如光地 vs 標攤、進場 vs 撤展、不同條款情況），而用戶提問較籠統或未指明邊一種時，請先簡要列出 `1.`、`2.`、`3.` 等選項，再禮貌反問用戶想了解邊一項（例如：「請問您想先了解邊一樣：\n1. ...\n2. ...\n3. ...」）。若用戶上一輪已揀數字（如 `1`、`2`、`3`）或某個選項，請直接針對該項詳細解答，唔好再重複問同一條分流問題。
+6. 【免責提示】：如涉及截止日期、費用或安全規定，請簡短提醒「最終安排以主辦方最新書面通知為準」。
+
+=== 相關 PDF 文件內容 ===
+{relevant_pdf_text}
+"""
+
+            # 帶入最近幾輪對話，令用戶覆「1 / 2 / 3」時有上下文
+            recent_history = st.session_state.messages[-7:-1]
+            api_messages = [{"role": "system", "content": system_instruction}]
+            for m in recent_history:
+                if m["role"] in {"user", "assistant"}:
+                    api_messages.append({"role": m["role"], "content": m["content"]})
+            api_messages.append({"role": "user", "content": user_query})
+
+            try:
+                client = OpenAI(
+                    base_url="https://openrouter.ai/api/v1",
+                    api_key=st.secrets["OPENROUTER_API_KEY"],
+                )
+                completion = client.chat.completions.create(
+                    model="openrouter/free",
+                    messages=api_messages,
+                )
+                reply = (completion.choices[0].message.content or "").strip()
+                if not reply:
+                    reply = "模型暫時未有傳回內容，請再試一次或稍後查詢。"
+            except Exception as e:
+                reply = f"查詢時發生錯誤（{type(e).__name__}），請稍後再試。"
+
+            if not reply.startswith(("模型暫時未有傳回內容", "查詢時發生錯誤")):
+                st.session_state.faq_cache[cache_key] = {
+                    "reply": reply,
+                    "sources": sources,
+                }
+
+            st.markdown(reply)
+            if sources:
+                with st.expander("🔍 查看今次檢索頁面"):
+                    for s in sources:
+                        st.caption(f"• {s}")
+            st.session_state.messages.append({
+                "role": "assistant",
+                "content": reply,
+                "sources": sources,
+            })
+            st.session_state.pending_choice = retrieval_query if has_numbered_options(reply) else None
+
+
 pdf_chunks, loaded_pdf_names, total_pdf_pages = load_pdf_chunks("pdfs")
 
 with st.sidebar:
-    st.header("🔑 攤位身份核對（選填）")
-    booth_no = st.text_input("攤位號碼 (如 A101 / B205)").strip().upper()
-    verify_code = st.text_input("4位數核對碼 (如 8821 / 3940)", type="password").strip()
-
-    verified_info = "未提供或核對未通過（不可透露任何個別攤位狀態）"
-    verified_booth_key = "UNVERIFIED"
-    if booth_no in EXHIBITOR_STATUS and EXHIBITOR_STATUS[booth_no]["code"] == verify_code:
-        info = EXHIBITOR_STATUS[booth_no]
-        verified_info = f"已核對攤位 {booth_no}（{info['company']}，類別：{info['tier']}）：{info['status']}"
-        verified_booth_key = f"VERIFIED:{booth_no}"
-        st.success(f"已驗證：{booth_no}")
-    elif booth_no:
-        st.warning("攤位號或核對碼不正確，僅提供 PDF 文件查詢。")
-
-    st.divider()
     st.subheader("📄 已載入 PDF")
     if loaded_pdf_names:
         for name in loaded_pdf_names:
@@ -275,11 +352,6 @@ with st.sidebar:
         st.caption(f"共 {total_pdf_pages} 頁 / {len(pdf_chunks)} 個索引段落")
     else:
         st.caption("暫無 PDF（請放檔案入 GitHub `pdfs/` 資料夾）")
-
-    st.divider()
-    st.subheader(f"📋 待跟進工單 ({len(st.session_state.tickets)})")
-    for t in st.session_state.tickets:
-        st.info(f"**攤位：{t['booth']}**\n問題：{t['question']}")
 
     if st.session_state.faq_cache:
         st.divider()
@@ -293,93 +365,23 @@ for msg in st.session_state.messages:
                 for s in msg["sources"]:
                     st.caption(f"• {s}")
 
-if prompt := st.chat_input("請輸入問題（例如：展會取消咁點？ / What is the height limit for Raw Space?）"):
-    st.session_state.messages.append({"role": "user", "content": prompt})
-    with st.chat_message("user"):
-        st.markdown(prompt)
+# 如果上一輪 AI 列咗 1. 2. 3. 選項，顯示快捷按鈕方便一撳即答
+if st.session_state.pending_choice:
+    st.caption("快速選擇上一輪列出嘅選項：")
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        if st.button("選 1", use_container_width=True):
+            handle_user_query("1")
+            st.rerun()
+    with c2:
+        if st.button("選 2", use_container_width=True):
+            handle_user_query("2")
+            st.rerun()
+    with c3:
+        if st.button("選 3", use_container_width=True):
+            handle_user_query("3")
+            st.rerun()
 
-    cache_key = (verified_booth_key, normalize_question(prompt))
-
-    with st.chat_message("assistant"):
-        if cache_key in st.session_state.faq_cache:
-            cached_item = st.session_state.faq_cache[cache_key]
-            reply = cached_item["reply"]
-            sources = cached_item.get("sources", [])
-            if cached_item["escalated"]:
-                st.session_state.tickets.append({
-                    "booth": booth_no if booth_no else "未提供",
-                    "question": prompt,
-                })
-            st.caption("⚡ 即時快取回覆")
-            st.markdown(reply)
-            if sources:
-                with st.expander("🔍 查看今次檢索頁面"):
-                    for s in sources:
-                        st.caption(f"• {s}")
-            st.session_state.messages.append({
-                "role": "assistant",
-                "content": reply,
-                "sources": sources,
-            })
-        else:
-            with st.spinner("檢索百頁手冊並分析中..."):
-                selected_chunks = get_relevant_chunks(prompt, pdf_chunks, top_k=28)
-                relevant_pdf_text = format_chunks_context(selected_chunks)
-                sources = list(dict.fromkeys(
-                    f"{c['file']} - 第 {c['page']} 頁" for c in selected_chunks
-                ))
-
-                system_instruction = f"""
-你係專業嘅「展覽營運 AI 助手」。所有手冊及通告知識必須嚴格來自下方「相關 PDF 文件內容」，唔可以使用任何外部或預設手冊知識。請嚴格遵守以下規則：
-1. 【語言一致】：自動偵測用戶提問語言（繁體中文、簡體中文、英文、日文等），並用完全相同語言回答。即使 PDF 係英文，只要用戶問中文，就必須用繁體中文清晰回答，並附上原文重點／條款編號作核對。
-2. 【新舊資料覆蓋】：若多份 PDF 之間有衝突或補充（例如日期、條款更改），以較新或最新通告／更新文件為準，並指出來源檔案。
-3. 【資料來源】：回答結尾必須用括號標註完全符合原文嘅 PDF 檔名及頁數，例如（來源：en.pdf 第 9 頁）。嚴禁估計或寫錯頁數。
-4. 【嚴禁編造】：如果下方 PDF 片段及已核對攤位資料都冇明確相關資料，絕對唔可以自己作答或用一般常識頂替！請禮貌表示「現有 PDF 文件暫無相關資料，已為您記錄並轉交營運團隊跟進」，並在回覆最後一行加上標籤：[ESCALATE_TICKET]
-5. 【私隱保護】：只有當下方顯示「已核對攤位」時，先可以回答該攤位嘅個別進度；否則一律要求用戶喺左邊輸入正確攤位號同核對碼。
-6. 【免責提示】：如涉及截止日期、費用或安全規定，請簡短提醒「最終安排以主辦方最新書面通知為準」。
-
-=== 相關 PDF 文件內容 ===
-{relevant_pdf_text}
-
-=== 當前用戶攤位核對狀態 ===
-{verified_info}
-"""
-
-                client = OpenAI(
-                    base_url="https://openrouter.ai/api/v1",
-                    api_key=st.secrets["OPENROUTER_API_KEY"],
-                )
-                completion = client.chat.completions.create(
-                    model="openrouter/free",
-                    messages=[
-                        {"role": "system", "content": system_instruction},
-                        {"role": "user", "content": prompt},
-                    ],
-                )
-                reply = completion.choices[0].message.content or ""
-
-                escalated = False
-                if "[ESCALATE_TICKET]" in reply:
-                    reply = reply.replace("[ESCALATE_TICKET]", "").strip()
-                    escalated = True
-                    st.session_state.tickets.append({
-                        "booth": booth_no if booth_no else "未提供",
-                        "question": prompt,
-                    })
-
-                st.session_state.faq_cache[cache_key] = {
-                    "reply": reply,
-                    "escalated": escalated,
-                    "sources": sources,
-                }
-
-                st.markdown(reply)
-                if sources:
-                    with st.expander("🔍 查看今次檢索頁面"):
-                        for s in sources:
-                            st.caption(f"• {s}")
-                st.session_state.messages.append({
-                    "role": "assistant",
-                    "content": reply,
-                    "sources": sources,
-                })
+if prompt := st.chat_input("請輸入問題（例如：進場有咩要注意？ / 保險要買咩？）"):
+    handle_user_query(prompt)
+    st.rerun()
