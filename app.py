@@ -1,4 +1,5 @@
 from pathlib import Path
+import math
 import re
 import streamlit as st
 from openai import OpenAI
@@ -7,93 +8,207 @@ from manual_data import EXHIBITOR_STATUS
 
 st.set_page_config(page_title="Exhibitor Ops AI 助手 (MVP)", page_icon="🎪")
 st.title("🎪 Exhibitor Ops AI 營運助手 (Demo)")
-st.caption("支援中／英／多語言查詢 • 全量讀取 PDF 並智能檢索 • 常見問題秒回")
+st.caption("支援百頁級 PDF 手冊 • 稀有詞加權檢索 • 中英雙語對照 • 常見問題秒回")
 
 if "tickets" not in st.session_state:
     st.session_state.tickets = []
 if "messages" not in st.session_state:
     st.session_state.messages = []
 if "faq_cache" not in st.session_state:
-    # 記錄 (攤位核對狀態, 標準化問題) -> 答案，令重複／常見問題直接秒回
     st.session_state.faq_cache = {}
+
+# 中英展覽常見術語對照（可隨時按你嘅展會手冊再加）
+QUERY_SYNONYMS = {
+    "取消": ["cancel", "cancellation", "cancelled", "postponement"],
+    "延期": ["postpone", "postponement", "reschedule", "postponed"],
+    "改期": ["postpone", "postponement", "reschedule", "change of date"],
+    "退款": ["refund", "return", "monies", "forfeit", "reimburse"],
+    "圖則": ["drawing", "drawings", "design", "plan", "submission", "raw space", "custom-built"],
+    "交圖": ["drawing", "drawings", "design", "plan", "submit", "submission", "deadline"],
+    "光地": ["raw space", "custom-built", "space only", "contractor"],
+    "標攤": ["shell scheme", "standard booth", "fascia"],
+    "楣板": ["fascia", "fascia board", "name board"],
+    "電力": ["power", "electricity", "electrical", "voltage", "socket", "amp", "lighting"],
+    "水電": ["water", "drainage", "compressed air", "utility", "utilities"],
+    "吊點": ["rigging", "suspension", "ceiling", "truss"],
+    "高度": ["height", "maximum height", "elevation", "limit"],
+    "搭建": ["construction", "build-up", "contractor", "stand fitting", "safety"],
+    "搬運": ["handling", "drayage", "move-in", "move-out", "freight", "cargo", "forwarder"],
+    "卸貨": ["unloading", "loading", "delivery", "vehicle", "dock", "marshalling"],
+    "進場": ["move-in", "build-up", "admission", "badge", "pass"],
+    "撤展": ["move-out", "dismantling", "teardown", "removal"],
+    "證件": ["badge", "pass", "exhibitor pass", "contractor pass", "registration"],
+    "保險": ["insurance", "liability", "indemnity", "public liability", "damage"],
+    "消防": ["fire", "flame", "retardant", "extinguisher", "safety", "hazardous"],
+    "噪音": ["noise", "sound", "decibel", "audio", "amplifier"],
+    "違規": ["breach", "penalty", "terminate", "termination", "violation", "deposit"],
+    "按金": ["deposit", "performance bond", "security deposit", "refund"],
+}
+
+STOP_TOKENS = {
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+    "will", "shall", "may", "can", "not", "all", "any", "other", "such",
+    "exhibition", "exhibitor", "exhibitors", "organiser", "organizer",
+    "的", "了", "在", "是", "有", "和", "與", "及", "或", "請", "問", "點", "咁", "幾", "時",
+}
+
+
+def tokenize(text: str) -> list[str]:
+    raw = re.findall(r"[a-zA-Z0-9]{2,}|[\u4e00-\u9fff]{2,4}", text.lower())
+    return [t for t in raw if t not in STOP_TOKENS]
+
+
+def split_page_into_chunks(text: str, chunk_size: int = 850, overlap: int = 150) -> list[str]:
+    cleaned = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if len(cleaned) <= chunk_size:
+        return [cleaned] if cleaned else []
+
+    chunks = []
+    start = 0
+    while start < len(cleaned):
+        end = start + chunk_size
+        chunks.append(cleaned[start:end])
+        if end >= len(cleaned):
+            break
+        start = end - overlap
+    return chunks
 
 
 @st.cache_data(show_spinner=False)
-def load_pdf_pages(folder_path: str = "pdfs") -> tuple[list[dict], list[str]]:
+def load_pdf_chunks(folder_path: str = "pdfs") -> tuple[list[dict], list[str], int]:
     pdf_dir = Path(folder_path)
     if not pdf_dir.exists():
-        return [], []
+        return [], [], 0
 
     loaded_files = []
-    pages_data = []
+    chunks_data = []
+    total_pages = 0
 
     for pdf_file in sorted(pdf_dir.glob("*.pdf")):
         loaded_files.append(pdf_file.name)
         try:
             reader = PdfReader(str(pdf_file))
+            total_pages += len(reader.pages)
             for idx, page in enumerate(reader.pages, start=1):
                 page_txt = (page.extract_text() or "").strip()
-                if page_txt:
-                    pages_data.append({
+                if not page_txt:
+                    continue
+                lines = [ln.strip() for ln in page_txt.splitlines() if ln.strip()]
+                header_text = " ".join(lines[:4]).lower()
+                for c_idx, chunk_txt in enumerate(split_page_into_chunks(page_txt), start=1):
+                    tokens = tokenize(chunk_txt)
+                    chunks_data.append({
                         "file": pdf_file.name,
                         "page": idx,
-                        "text": page_txt,
+                        "chunk": c_idx,
+                        "text": chunk_txt,
+                        "text_lower": chunk_txt.lower(),
+                        "header_lower": header_text,
+                        "token_set": set(tokens),
                     })
         except Exception as e:
-            pages_data.append({
+            chunks_data.append({
                 "file": pdf_file.name,
                 "page": 0,
+                "chunk": 0,
                 "text": f"讀取失敗：{e}",
+                "text_lower": "",
+                "header_lower": "",
+                "token_set": set(),
             })
 
-    return pages_data, loaded_files
+    return chunks_data, loaded_files, total_pages
 
 
-def get_relevant_context(query: str, pages_data: list[dict], top_k: int = 12) -> str:
-    if not pages_data:
-        return "（目前沒有載入任何 PDF 文件）"
+def expand_query(query: str) -> tuple[set[str], list[str]]:
+    q_lower = query.lower()
+    tokens = set(tokenize(q_lower))
+    phrases = []
 
-    if len(pages_data) <= top_k:
-        return "\n\n".join(
-            f"[{p['file']} - 第 {p['page']} 頁]\n{p['text']}" for p in pages_data
-        )
+    for zh_term, en_terms in QUERY_SYNONYMS.items():
+        if zh_term in q_lower:
+            tokens.add(zh_term)
+            for term in en_terms:
+                if " " in term:
+                    phrases.append(term.lower())
+                tokens.update(tokenize(term))
 
-    tokens = set(re.findall(r"[a-zA-Z0-9]+|[\u4e00-\u9fff]{1,2}", query.lower()))
-    scored_by_file: dict[str, list[tuple[int, int, dict]]] = {}
+    return tokens, phrases
 
-    for idx, p in enumerate(pages_data):
-        text_lower = p["text"].lower()
-        score = sum(text_lower.count(t) for t in tokens)
-        scored_by_file.setdefault(p["file"], []).append((score, -idx, p))
 
-    for f in scored_by_file:
-        scored_by_file[f].sort(reverse=True)
+def get_relevant_chunks(query: str, chunks_data: list[dict], top_k: int = 20) -> list[dict]:
+    if not chunks_data:
+        return []
+    if len(chunks_data) <= top_k:
+        return chunks_data
 
-    selected_pages = []
-    used_ids = set()
+    q_tokens, q_phrases = expand_query(query)
+    if not q_tokens and not q_phrases:
+        return chunks_data[:top_k]
 
-    # 1. 先為每份 PDF 保留最多 4 頁高相關頁面，確保每份文件都有代表
-    per_file_quota = max(1, min(4, top_k // max(1, len(scored_by_file))))
-    for f, items in scored_by_file.items():
-        for _, _, p in items[:per_file_quota]:
-            pid = id(p)
-            if pid not in used_ids and len(selected_pages) < top_k:
-                selected_pages.append(p)
-                used_ids.add(pid)
+    # 計算每個詞喺成批手冊入面出現嘅段落數（越罕見分數越高）
+    total_docs = len(chunks_data)
+    doc_freq = {
+        t: sum(1 for c in chunks_data if t in c["token_set"])
+        for t in q_tokens
+    }
 
-    # 2. 剩餘名額按整體相關度補齊
-    all_scored = [item for items in scored_by_file.values() for item in items]
-    all_scored.sort(reverse=True)
-    for _, _, p in all_scored:
-        if len(selected_pages) >= top_k:
+    scored = []
+    for idx, c in enumerate(chunks_data):
+        score = 0.0
+        txt_l = c["text_lower"]
+        hdr_l = c["header_lower"]
+
+        for t in q_tokens:
+            df = doc_freq.get(t, 0)
+            if df == 0:
+                continue
+            idf = math.log((total_docs + 1) / (df + 0.5)) + 1.0
+            tf = txt_l.count(t)
+            if tf > 0:
+                score += min(tf, 5) * idf
+            if t in hdr_l:
+                score += 2.5 * idf
+
+        for ph in q_phrases:
+            if ph in txt_l:
+                score += 6.0
+            if ph in hdr_l:
+                score += 8.0
+
+        if score > 0:
+            scored.append((score, -idx, c))
+
+    scored.sort(reverse=True)
+
+    # 限制同一頁最多抽 2 段，確保可以覆蓋更多唔同頁數同唔同 PDF
+    selected = []
+    page_counts: dict[tuple[str, int], int] = {}
+    for _, _, c in scored:
+        key = (c["file"], c["page"])
+        if page_counts.get(key, 0) >= 2:
+            continue
+        selected.append(c)
+        page_counts[key] = page_counts.get(key, 0) + 1
+        if len(selected) >= top_k:
             break
-        pid = id(p)
-        if pid not in used_ids:
-            selected_pages.append(p)
-            used_ids.add(pid)
 
+    # 若命中極少，補每份 PDF 頭幾段作基本參考
+    if not selected:
+        seen_files = set()
+        for c in chunks_data:
+            if c["file"] not in seen_files:
+                selected.append(c)
+                seen_files.add(c["file"])
+
+    return selected
+
+
+def format_chunks_context(chunks: list[dict]) -> str:
+    if not chunks:
+        return "（目前沒有載入任何 PDF 文件）"
     return "\n\n".join(
-        f"[{p['file']} - 第 {p['page']} 頁]\n{p['text']}" for p in selected_pages
+        f"[{c['file']} - 第 {c['page']} 頁]\n{c['text']}" for c in chunks
     )
 
 
@@ -101,7 +216,7 @@ def normalize_question(q: str) -> str:
     return re.sub(r"\s+", " ", q.strip().lower())
 
 
-pdf_pages, loaded_pdf_names = load_pdf_pages("pdfs")
+pdf_chunks, loaded_pdf_names, total_pdf_pages = load_pdf_chunks("pdfs")
 
 with st.sidebar:
     st.header("🔑 攤位身份核對（選填）")
@@ -123,7 +238,7 @@ with st.sidebar:
     if loaded_pdf_names:
         for name in loaded_pdf_names:
             st.caption(f"• {name}")
-        st.caption(f"共 {len(pdf_pages)} 頁已索引")
+        st.caption(f"共 {total_pdf_pages} 頁 / {len(pdf_chunks)} 個索引段落")
     else:
         st.caption("暫無 PDF（請放檔案入 GitHub `pdfs/` 資料夾）")
 
@@ -139,8 +254,12 @@ with st.sidebar:
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
+        if msg.get("sources"):
+            with st.expander("🔍 查看今次檢索頁面"):
+                for s in msg["sources"]:
+                    st.caption(f"• {s}")
 
-if prompt := st.chat_input("請輸入問題（例如：展會取消咁點？ / What are the exhibitor requirements?）"):
+if prompt := st.chat_input("請輸入問題（例如：展會取消咁點？ / What is the height limit for Raw Space?）"):
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.markdown(prompt)
@@ -151,6 +270,7 @@ if prompt := st.chat_input("請輸入問題（例如：展會取消咁點？ / W
         if cache_key in st.session_state.faq_cache:
             cached_item = st.session_state.faq_cache[cache_key]
             reply = cached_item["reply"]
+            sources = cached_item.get("sources", [])
             if cached_item["escalated"]:
                 st.session_state.tickets.append({
                     "booth": booth_no if booth_no else "未提供",
@@ -158,17 +278,30 @@ if prompt := st.chat_input("請輸入問題（例如：展會取消咁點？ / W
                 })
             st.caption("⚡ 即時快取回覆")
             st.markdown(reply)
-            st.session_state.messages.append({"role": "assistant", "content": reply})
+            if sources:
+                with st.expander("🔍 查看今次檢索頁面"):
+                    for s in sources:
+                        st.caption(f"• {s}")
+            st.session_state.messages.append({
+                "role": "assistant",
+                "content": reply,
+                "sources": sources,
+            })
         else:
-            with st.spinner("檢索 PDF 並查詢中..."):
-                relevant_pdf_text = get_relevant_context(prompt, pdf_pages, top_k=12)
+            with st.spinner("檢索百頁手冊並分析中..."):
+                selected_chunks = get_relevant_chunks(prompt, pdf_chunks, top_k=20)
+                relevant_pdf_text = format_chunks_context(selected_chunks)
+                # 去重顯示檢索過嘅檔名及頁碼
+                sources = list(dict.fromkeys(
+                    f"{c['file']} - 第 {c['page']} 頁" for c in selected_chunks
+                ))
 
                 system_instruction = f"""
 你係專業嘅「展覽營運 AI 助手」。所有手冊及通告知識必須嚴格來自下方「相關 PDF 文件內容」，唔可以使用任何外部或預設手冊知識。請嚴格遵守以下規則：
 1. 【語言一致】：自動偵測用戶提問語言（繁體中文、簡體中文、英文、日文等），並用完全相同語言回答。即使 PDF 係英文，只要用戶問中文，就必須用繁體中文清晰回答，並附上原文重點／條款編號作核對。
 2. 【新舊資料覆蓋】：若多份 PDF 之間有衝突或補充（例如日期、條款更改），以較新或最新通告／更新文件為準，並指出來源檔案。
 3. 【資料來源】：回答結尾必須用括號標註完全符合原文嘅 PDF 檔名及頁數，例如（來源：en.pdf 第 13 頁）。嚴禁估計或寫錯頁數。
-4. 【嚴禁編造】：如果已載入 PDF 及已核對攤位資料都冇明確相關資料，絕對唔可以自己作答或用一般常識頂替！請禮貌表示「現有 PDF 文件暫無相關資料，已為您記錄並轉交營運團隊跟進」，並在回覆最後一行加上標籤：[ESCALATE_TICKET]
+4. 【嚴禁編造】：如果下方 PDF 片段及已核對攤位資料都冇明確相關資料，絕對唔可以自己作答或用一般常識頂替！請禮貌表示「現有 PDF 文件暫無相關資料，已為您記錄並轉交營運團隊跟進」，並在回覆最後一行加上標籤：[ESCALATE_TICKET]
 5. 【私隱保護】：只有當下方顯示「已核對攤位」時，先可以回答該攤位嘅個別進度；否則一律要求用戶喺左邊輸入正確攤位號同核對碼。
 6. 【免責提示】：如涉及截止日期、費用或安全規定，請簡短提醒「最終安排以主辦方最新書面通知為準」。
 
@@ -204,7 +337,16 @@ if prompt := st.chat_input("請輸入問題（例如：展會取消咁點？ / W
                 st.session_state.faq_cache[cache_key] = {
                     "reply": reply,
                     "escalated": escalated,
+                    "sources": sources,
                 }
 
                 st.markdown(reply)
-                st.session_state.messages.append({"role": "assistant", "content": reply})
+                if sources:
+                    with st.expander("🔍 查看今次檢索頁面"):
+                        for s in sources:
+                            st.caption(f"• {s}")
+                st.session_state.messages.append({
+                    "role": "assistant",
+                    "content": reply,
+                    "sources": sources,
+                })
