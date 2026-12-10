@@ -59,16 +59,41 @@ def get_relevant_context(query: str, pages_data: list[dict], top_k: int = 12) ->
         )
 
     tokens = set(re.findall(r"[a-zA-Z0-9]+|[\u4e00-\u9fff]{1,2}", query.lower()))
-    scored = []
-    for p in pages_data:
+    scored_by_file: dict[str, list[tuple[int, int, dict]]] = {}
+
+    for idx, p in enumerate(pages_data):
         text_lower = p["text"].lower()
         score = sum(text_lower.count(t) for t in tokens)
-        scored.append((score, p))
+        scored_by_file.setdefault(p["file"], []).append((score, -idx, p))
 
-    scored.sort(key=lambda x: x[0], reverse=True)
-    selected = [p for _, p in scored[:top_k]]
+    for f in scored_by_file:
+        scored_by_file[f].sort(reverse=True)
+
+    selected_pages = []
+    used_ids = set()
+
+    # 1. 先為每份 PDF 保留最多 4 頁高相關頁面，確保每份文件都有代表
+    per_file_quota = max(1, min(4, top_k // max(1, len(scored_by_file))))
+    for f, items in scored_by_file.items():
+        for _, _, p in items[:per_file_quota]:
+            pid = id(p)
+            if pid not in used_ids and len(selected_pages) < top_k:
+                selected_pages.append(p)
+                used_ids.add(pid)
+
+    # 2. 剩餘名額按整體相關度補齊
+    all_scored = [item for items in scored_by_file.values() for item in items]
+    all_scored.sort(reverse=True)
+    for _, _, p in all_scored:
+        if len(selected_pages) >= top_k:
+            break
+        pid = id(p)
+        if pid not in used_ids:
+            selected_pages.append(p)
+            used_ids.add(pid)
+
     return "\n\n".join(
-        f"[{p['file']} - 第 {p['page']} 頁]\n{p['text']}" for p in selected
+        f"[{p['file']} - 第 {p['page']} 頁]\n{p['text']}" for p in selected_pages
     )
 
 
